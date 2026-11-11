@@ -68,13 +68,16 @@
     </details>
 
     <details open class="grp">
-      <summary>Заметки</summary>
+      <summary>Заметки и копии</summary>
       <p class="hint">Нажмите на любой день на странице, чтобы вписать заметку и настроить размер, цвет и положение текста. Заметка попадёт в печать и во все файлы.</p>
       <label class="row"><span>Размер текста</span><input type="range" data-key="noteScale" min="0.5" max="3" step="0.05"><output id="noteScaleVal"></output></label>
+      <div class="lbl">Автокопии</div>
+      <p class="hint">Заметки и настройки сохраняются сами. Прежнее состояние можно вернуть:</p>
+      <div class="row"><select id="backupSel" aria-label="Автокопии"></select><button type="button" id="backupRestore" class="mini">Вернуть</button></div>
       <div class="btns">
-        <button type="button" id="notesSave">Сохранить в файл</button>
-        <label class="btn">Загрузить из файла<input type="file" id="notesLoad" accept="application/json,.json" hidden></label>
-        <button type="button" id="notesClear" class="danger">Очистить все</button>
+        <button type="button" id="backupSave">Сохранить копию в файл</button>
+        <label class="btn">Загрузить копию из файла<input type="file" id="backupLoad" accept="application/json,.json" hidden></label>
+        <button type="button" id="notesClear" class="danger">Очистить все заметки</button>
       </div>
     </details>
 

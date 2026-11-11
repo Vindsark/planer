@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"flag"
@@ -13,7 +14,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -23,30 +26,122 @@ import (
 var assets embed.FS
 
 const (
-	defaultPort  = 47231
-	byeGrace     = 3 * time.Second
-	pingTimeout  = 5 * time.Minute
-	maxStateSize = 64 << 20
+	defaultPort    = 47231
+	byeGrace       = 3 * time.Second
+	pingTimeout    = 5 * time.Minute
+	maxStateSize   = 64 << 20
+	backupInterval = 5 * time.Minute
+	backupLimit    = 60
 )
 
+var backupName = regexp.MustCompile(`^state-[0-9.-]+\.json$`)
+
 type server struct {
+	dir       string
 	statePath string
+	imagePath string
+	backupDir string
 	mu        sync.Mutex
 	lastPing  time.Time
 	seen      bool
 	bye       *time.Timer
 }
 
-func statePath() string {
+type backupInfo struct {
+	Name  string `json:"name"`
+	Time  string `json:"time"`
+	Notes int    `json:"notes"`
+}
+
+func dataDir() string {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
 		dir = "."
 	}
-	dir = filepath.Join(dir, "planer")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "planer-state.json"
+	return filepath.Join(dir, "planer")
+}
+
+func newServer() *server {
+	dir := dataDir()
+	s := &server{
+		dir:       dir,
+		statePath: filepath.Join(dir, "state.json"),
+		imagePath: filepath.Join(dir, "background.txt"),
+		backupDir: filepath.Join(dir, "backups"),
 	}
-	return filepath.Join(dir, "state.json")
+	_ = os.MkdirAll(s.backupDir, 0o755)
+	if old, err := os.ReadFile(s.statePath); err == nil {
+		s.backup(old, false)
+	}
+	return s
+}
+
+func countNotes(data []byte) int {
+	var v struct {
+		Notes map[string]json.RawMessage `json:"notes"`
+	}
+	if json.Unmarshal(data, &v) != nil {
+		return 0
+	}
+	return len(v.Notes)
+}
+
+func hasContent(data []byte) bool {
+	var v struct {
+		Settings map[string]json.RawMessage `json:"settings"`
+		Notes    map[string]json.RawMessage `json:"notes"`
+	}
+	if json.Unmarshal(data, &v) != nil {
+		return false
+	}
+	return len(v.Notes) > 0 || len(v.Settings) > 0
+}
+
+func (s *server) backupList() []backupInfo {
+	entries, err := os.ReadDir(s.backupDir)
+	if err != nil {
+		return nil
+	}
+	list := []backupInfo{}
+	for _, e := range entries {
+		if e.IsDir() || !backupName.MatchString(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		data, _ := os.ReadFile(filepath.Join(s.backupDir, e.Name()))
+		list = append(list, backupInfo{Name: e.Name(), Time: info.ModTime().Format(time.RFC3339), Notes: countNotes(data)})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name > list[j].Name })
+	return list
+}
+
+func (s *server) backup(old []byte, force bool) {
+	if !hasContent(old) {
+		return
+	}
+	list := s.backupList()
+	if len(list) > 0 {
+		newest := filepath.Join(s.backupDir, list[0].Name)
+		if prev, err := os.ReadFile(newest); err == nil && bytes.Equal(prev, old) {
+			return
+		}
+		if !force {
+			if t, err := time.Parse(time.RFC3339, list[0].Time); err == nil && time.Since(t) < backupInterval {
+				return
+			}
+		}
+	}
+	name := "state-" + time.Now().Format("20060102-150405.000") + ".json"
+	if err := os.WriteFile(filepath.Join(s.backupDir, name), old, 0o644); err != nil {
+		return
+	}
+	list = s.backupList()
+	for i := backupLimit; i < len(list); i++ {
+		_ = os.Remove(filepath.Join(s.backupDir, list[i].Name))
+	}
 }
 
 func (s *server) guard(next http.Handler) http.Handler {
@@ -81,7 +176,7 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_, _ = w.Write(data)
-	case http.MethodPut:
+	case http.MethodPut, http.MethodPost:
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 			http.Error(w, "bad content type", http.StatusUnsupportedMediaType)
 			return
@@ -93,12 +188,11 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		tmp := s.statePath + ".tmp"
-		if err := os.WriteFile(tmp, body, 0o644); err != nil {
-			http.Error(w, "write failed", http.StatusInternalServerError)
-			return
+		if old, err := os.ReadFile(s.statePath); err == nil {
+			force := r.URL.Query().Get("force") == "1" || countNotes(body) < countNotes(old)
+			s.backup(old, force)
 		}
-		if err := os.Rename(tmp, s.statePath); err != nil {
+		if err := writeFile(s.statePath, body); err != nil {
 			http.Error(w, "write failed", http.StatusInternalServerError)
 			return
 		}
@@ -106,6 +200,83 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	}
+}
+
+func writeFile(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func (s *server) handleImage(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.Lock()
+		data, _ := os.ReadFile(s.imagePath)
+		s.mu.Unlock()
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(data)
+	case http.MethodPut:
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxStateSize))
+		if err != nil || !bytes.HasPrefix(body, []byte("data:image/")) {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if err := writeFile(s.imagePath, body); err != nil {
+			http.Error(w, "write failed", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case http.MethodDelete:
+		s.mu.Lock()
+		_ = os.Remove(s.imagePath)
+		s.mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func (s *server) handleBackups(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	s.mu.Lock()
+	list := s.backupList()
+	s.mu.Unlock()
+	if list == nil {
+		list = []backupInfo{}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(list)
+}
+
+func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	if r.Method != http.MethodGet || !backupName.MatchString(name) {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+	s.mu.Lock()
+	data, err := os.ReadFile(filepath.Join(s.backupDir, name))
+	s.mu.Unlock()
+	if err != nil {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(data)
 }
 
 func (s *server) handlePing(w http.ResponseWriter, r *http.Request) {
@@ -178,9 +349,12 @@ func main() {
 		os.Exit(1)
 	}
 
-	s := &server{statePath: statePath()}
+	s := newServer()
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", s.handleState)
+	mux.HandleFunc("/api/image", s.handleImage)
+	mux.HandleFunc("/api/backups", s.handleBackups)
+	mux.HandleFunc("/api/backup", s.handleBackup)
 	mux.HandleFunc("/api/ping", s.handlePing)
 	mux.HandleFunc("/api/bye", s.handleBye)
 	files := http.FileServer(http.FS(sub))
@@ -197,6 +371,7 @@ func main() {
 	url := "http://" + ln.Addr().String()
 
 	fmt.Println("Planer is running at " + url)
+	fmt.Println("Data folder: " + s.dir)
 	fmt.Println("Close the browser tab or press Ctrl+C to quit")
 
 	if !*noBrowser {

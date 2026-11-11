@@ -16,41 +16,163 @@
   const sheet = $('#sheet');
   const stage = $('#stage');
 
+  const STATE_VERSION = 2;
+  const BACKUP_KEY = 'planer.backups';
+
+  function cleanNotes(src) {
+    const out = {};
+    if (!src || typeof src !== 'object') return out;
+    Object.keys(src).forEach(function (k) {
+      const nt = P.noteCompact(src[k]);
+      if (nt != null) out[k] = nt;
+    });
+    return out;
+  }
+
+  function stateHasContent(text) {
+    try {
+      const j = JSON.parse(text);
+      return Object.keys(j.notes || {}).length > 0 || Object.keys(j.settings || {}).length > 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function notesIn(text) {
+    try {
+      return Object.keys(JSON.parse(text).notes || {}).length;
+    } catch (e) {
+      return 0;
+    }
+  }
+
   const Store = {
     timer: null,
+    dirty: false,
+    onSaved: null,
     async load() {
+      let state = null;
       try {
         const r = await fetch('api/state', { cache: 'no-store' });
         if (r.ok) {
-          const j = await r.json();
+          state = await r.json();
           serverMode = true;
-          return j;
         }
       } catch (e) {
         serverMode = false;
       }
-      try {
-        return JSON.parse(localStorage.getItem('planer.state') || 'null');
-      } catch (e) {
-        return null;
+      if (serverMode) {
+        try {
+          const r = await fetch('api/image', { cache: 'no-store' });
+          if (r.ok) {
+            const t = await r.text();
+            if (t) state.image = t;
+          }
+        } catch (e) {}
+        return state;
       }
+      try {
+        state = JSON.parse(localStorage.getItem('planer.state') || 'null');
+      } catch (e) {
+        state = null;
+      }
+      try {
+        const im = localStorage.getItem('planer.image');
+        if (im) {
+          state = state || {};
+          state.image = im;
+        }
+      } catch (e) {}
+      return state;
+    },
+    payload() {
+      return JSON.stringify({ version: STATE_VERSION, settings: st, notes: notes });
     },
     save() {
+      this.dirty = true;
       clearTimeout(this.timer);
-      this.timer = setTimeout(function () {
-        const data = { settings: st, notes: notes, image: image };
-        if (serverMode) {
-          fetch('api/state', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).catch(function () {});
-          return;
+      this.timer = setTimeout(function () { Store.flush(); }, 150);
+    },
+    flush(force) {
+      if (!this.dirty && !force) return;
+      clearTimeout(this.timer);
+      this.dirty = false;
+      const body = this.payload();
+      if (serverMode) {
+        fetch('api/state' + (force ? '?force=1' : ''), {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: body,
+          keepalive: body.length < 60000
+        }).then(function (r) {
+          if (!r.ok) toast('Не удалось сохранить данные');
+          else if (Store.onSaved) Store.onSaved();
+        }).catch(function () {});
+        return;
+      }
+      this.localWrite(body, force);
+    },
+    localWrite(body, force) {
+      try {
+        const prev = localStorage.getItem('planer.state');
+        if (prev && stateHasContent(prev)) {
+          const list = JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]');
+          const last = list[list.length - 1];
+          const stale = !last || Date.now() - last.t > 5 * 60 * 1000;
+          const shrunk = notesIn(body) < notesIn(prev);
+          if ((stale || shrunk || force) && (!last || last.data !== prev)) {
+            list.push({ t: Date.now(), data: prev });
+            while (list.length > 10) list.shift();
+            localStorage.setItem(BACKUP_KEY, JSON.stringify(list));
+          }
         }
+        localStorage.setItem('planer.state', body);
+        if (Store.onSaved) Store.onSaved();
+      } catch (e) {
+        toast('Не удалось сохранить данные в браузере');
+      }
+    },
+    saveImage() {
+      if (serverMode) {
+        const req = image
+          ? fetch('api/image', { method: 'PUT', headers: { 'Content-Type': 'text/plain' }, body: image })
+          : fetch('api/image', { method: 'DELETE' });
+        req.catch(function () {});
+        return;
+      }
+      try {
+        if (image) localStorage.setItem('planer.image', image);
+        else localStorage.removeItem('planer.image');
+      } catch (e) {
+        toast('Картинка слишком большая, чтобы запомнить её в браузере');
+      }
+    },
+    async backups() {
+      if (serverMode) {
         try {
-          localStorage.setItem('planer.state', JSON.stringify(data));
+          const r = await fetch('api/backups', { cache: 'no-store' });
+          const list = await r.json();
+          return list.map(function (b) {
+            return { id: b.name, time: new Date(b.time), notes: b.notes };
+          });
         } catch (e) {
-          try {
-            localStorage.setItem('planer.state', JSON.stringify({ settings: st, notes: notes, image: null }));
-          } catch (e2) {}
+          return [];
         }
-      }, 250);
+      }
+      try {
+        return JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]').map(function (b, i) {
+          return { id: String(i), time: new Date(b.t), notes: notesIn(b.data) };
+        }).reverse();
+      } catch (e) {
+        return [];
+      }
+    },
+    async readBackup(id) {
+      if (serverMode) {
+        const r = await fetch('api/backup?name=' + encodeURIComponent(id), { cache: 'no-store' });
+        return r.json();
+      }
+      return JSON.parse(JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]')[+id].data);
     }
   };
 
@@ -280,6 +402,7 @@
     $('#imgClear').addEventListener('click', function () {
       image = null;
       if (st.bg === 'image') st.bg = 'arcs';
+      Store.saveImage();
       change();
     });
     $$('[data-export]').forEach(function (b) {
@@ -310,6 +433,7 @@
       image = c.toDataURL('image/jpeg', 0.88);
       URL.revokeObjectURL(url);
       st.bg = 'image';
+      Store.saveImage();
       change();
     };
     img.onerror = function () {
@@ -596,33 +720,79 @@
         $('#noteOk').click();
       }
     });
-    $('#notesSave').addEventListener('click', function () {
-      download(new Blob([JSON.stringify({ version: 1, notes: notes }, null, 2)], { type: 'application/json' }), 'planer-notes.json');
+    $('#backupSave').addEventListener('click', function () {
+      const d = new Date();
+      const stamp = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+      const data = { version: STATE_VERSION, settings: st, notes: notes, image: image };
+      download(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }), 'planer-backup-' + stamp + '.json');
     });
-    $('#notesLoad').addEventListener('change', function (e) {
+    $('#backupLoad').addEventListener('change', function (e) {
       const f = e.target.files[0];
       e.target.value = '';
       if (!f) return;
       f.text().then(function (t) {
-        const j = JSON.parse(t);
-        const src = j && j.notes ? j.notes : j;
-        Object.keys(src).forEach(function (k) {
-          const nt = P.noteCompact(src[k]);
-          if (nt != null) notes[k] = nt;
-        });
-        render();
-        Store.save();
-        toast('Заметки загружены');
+        restoreData(JSON.parse(t));
       }).catch(function () { toast('Не удалось прочитать файл'); });
+    });
+    $('#backupRestore').addEventListener('click', function () {
+      const id = $('#backupSel').value;
+      if (!id) return;
+      Store.readBackup(id).then(function (d) {
+        restoreData(d);
+      }).catch(function () { toast('Не удалось открыть копию'); });
     });
     $('#notesClear').addEventListener('click', function () {
       if (!Object.keys(notes).length) return;
-      if (confirm('Удалить все заметки?')) {
+      if (confirm('Удалить все заметки? Их можно будет вернуть из автокопий.')) {
+        Store.flush();
         notes = {};
         render();
         Store.save();
+        Store.flush();
+        refreshBackups();
       }
     });
+  }
+
+  function restoreData(d) {
+    if (!d || typeof d !== 'object') {
+      toast('Файл не похож на копию планера');
+      return;
+    }
+    const full = !!d.settings;
+    const incoming = cleanNotes(d.notes && typeof d.notes === 'object' ? d.notes : (full ? {} : d));
+    const text = full ? 'Заменить текущие заметки и настройки данными из копии? Текущее состояние сохранится в автокопиях.' : 'Добавить заметки из файла к текущим?';
+    if (!confirm(text)) return;
+    Store.flush();
+    if (full) {
+      st = Object.assign({}, P.defaults, d.settings);
+      notes = incoming;
+      if ('image' in d) {
+        image = typeof d.image === 'string' && d.image.indexOf('data:image/') === 0 ? d.image : null;
+        Store.saveImage();
+      }
+      if (st.bg === 'image' && !image) st.bg = 'arcs';
+    } else {
+      notes = Object.assign({}, notes, incoming);
+    }
+    buildMonthSelect();
+    buildPalettes();
+    change();
+    Store.flush(true);
+    refreshBackups();
+    toast('Данные восстановлены');
+  }
+
+  async function refreshBackups() {
+    const sel = $('#backupSel');
+    if (document.activeElement === sel) return;
+    const list = await Store.backups();
+    sel.innerHTML = '';
+    sel.appendChild(opt('', list.length ? 'Выберите копию…' : 'Копий пока нет'));
+    list.forEach(function (b) {
+      sel.appendChild(opt(b.id, b.time.toLocaleString() + ' · заметок: ' + b.notes));
+    });
+    $('#backupRestore').disabled = !list.length;
   }
 
   function startHeartbeat() {
@@ -630,23 +800,41 @@
     const ping = function () { fetch('api/ping', { method: 'POST' }).catch(function () {}); };
     ping();
     setInterval(ping, 5000);
-    window.addEventListener('pagehide', function () { navigator.sendBeacon('api/bye'); });
   }
 
   async function init() {
     const saved = await Store.load();
     if (saved && saved.settings) st = Object.assign({}, P.defaults, saved.settings);
-    if (saved && saved.notes) notes = saved.notes;
-    if (saved && saved.image) image = saved.image;
+    if (saved && saved.notes) notes = cleanNotes(saved.notes);
+    if (saved && typeof saved.image === 'string' && saved.image.indexOf('data:image/') === 0) image = saved.image;
     if (st.bg === 'image' && !image) st.bg = 'arcs';
+    const migrate = !!saved && saved.version !== STATE_VERSION && (saved.settings || saved.notes);
     buildStaticControls();
     buildMonthSelect();
     buildPalettes();
     bindControls();
     bindNotes();
     window.addEventListener('afterprint', function () { $('#printRoot').innerHTML = ''; });
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState === 'hidden') Store.flush();
+    });
+    window.addEventListener('beforeunload', function () { Store.flush(); });
+    window.addEventListener('pagehide', function () {
+      Store.flush();
+      if (serverMode) navigator.sendBeacon('api/bye');
+    });
+    let refreshTimer = null;
+    Store.onSaved = function () {
+      clearTimeout(refreshTimer);
+      refreshTimer = setTimeout(refreshBackups, 1500);
+    };
     syncControls();
     render();
+    if (migrate) {
+      if (image) Store.saveImage();
+      Store.save();
+    }
+    refreshBackups();
     startHeartbeat();
   }
 

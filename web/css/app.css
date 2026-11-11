@@ -105,6 +105,7 @@ select, input[type=number], textarea {
 .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 6px 0; }
 .row > span:first-child, .row > .lbl { color: var(--muted); flex: 0 0 auto; }
 .row select, .row input[type=number] { flex: 1 1 auto; max-width: 190px; }
+#backupSel { max-width: none; }
 .row input[type=range] { flex: 1 1 auto; max-width: 150px; }
 .row output { flex: 0 0 42px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .pair { display: flex; align-items: center; gap: 6px; flex: 1 1 auto; justify-content: flex-end; max-width: 190px; }
