@@ -57,7 +57,12 @@ html, body {
 
 .brand { font-weight: 700; font-size: 18px; letter-spacing: 0.02em; }
 .nav { display: flex; align-items: center; gap: 6px; margin: 0 auto; flex-wrap: wrap; justify-content: center; }
-.actions { display: flex; gap: 8px; }
+.actions { display: flex; gap: 8px; align-items: center; }
+.savestate { font-size: 13px; color: var(--muted); }
+.savestate::before { content: ''; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: #2e9e5b; }
+.savestate.pending::before { background: #d9a400; }
+.savestate.failed { color: var(--danger); font-weight: 600; }
+.savestate.failed::before { background: var(--danger); }
 
 button, select, input, textarea {
   font: inherit;

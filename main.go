@@ -27,8 +27,7 @@ var assets embed.FS
 
 const (
 	defaultPort    = 47231
-	byeGrace       = 3 * time.Second
-	pingTimeout    = 5 * time.Minute
+	byeGrace       = 4 * time.Second
 	maxStateSize   = 64 << 20
 	backupInterval = 5 * time.Minute
 	backupLimit    = 60
@@ -37,14 +36,17 @@ const (
 var backupName = regexp.MustCompile(`^state-[0-9.-]+\.json$`)
 
 type server struct {
-	dir       string
-	statePath string
-	imagePath string
-	backupDir string
-	mu        sync.Mutex
-	lastPing  time.Time
-	seen      bool
-	bye       *time.Timer
+	dir        string
+	statePath  string
+	imagePath  string
+	backupDir  string
+	mu         sync.Mutex
+	pages      map[string]time.Time
+	seen       bool
+	explicit   bool
+	emptyAt    time.Time
+	staleAfter time.Duration
+	idleExit   time.Duration
 }
 
 type backupInfo struct {
@@ -68,6 +70,7 @@ func newServer() *server {
 		statePath: filepath.Join(dir, "state.json"),
 		imagePath: filepath.Join(dir, "background.txt"),
 		backupDir: filepath.Join(dir, "backups"),
+		pages:     map[string]time.Time{},
 	}
 	_ = os.MkdirAll(s.backupDir, 0o755)
 	if old, err := os.ReadFile(s.statePath); err == nil {
@@ -84,6 +87,16 @@ func countNotes(data []byte) int {
 		return 0
 	}
 	return len(v.Notes)
+}
+
+func savedAt(data []byte) float64 {
+	var v struct {
+		SavedAt float64 `json:"savedAt"`
+	}
+	if json.Unmarshal(data, &v) != nil {
+		return 0
+	}
+	return v.SavedAt
 }
 
 func hasContent(data []byte) bool {
@@ -188,9 +201,18 @@ func (s *server) handleState(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		forced := r.URL.Query().Get("force") == "1"
 		if old, err := os.ReadFile(s.statePath); err == nil {
-			force := r.URL.Query().Get("force") == "1" || countNotes(body) < countNotes(old)
-			s.backup(old, force)
+			if base := r.URL.Query().Get("base"); base != "" && !forced {
+				var b float64
+				if _, err := fmt.Sscanf(base, "%g", &b); err == nil && savedAt(old) > b {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusConflict)
+					_, _ = w.Write(old)
+					return
+				}
+			}
+			s.backup(old, forced || countNotes(body) < countNotes(old))
 		}
 		if err := writeFile(s.statePath, body); err != nil {
 			http.Error(w, "write failed", http.StatusInternalServerError)
@@ -279,34 +301,62 @@ func (s *server) handleBackup(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(data)
 }
 
+func (s *server) handleHello(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(map[string]string{"app": "planer", "dir": s.dir})
+}
+
 func (s *server) handlePing(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
 	s.mu.Lock()
-	s.lastPing = time.Now()
-	s.seen = true
-	if s.bye != nil {
-		s.bye.Stop()
-		s.bye = nil
+	if id != "" {
+		s.pages[id] = time.Now()
 	}
+	s.seen = true
+	s.explicit = false
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) handleBye(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
 	s.mu.Lock()
-	if s.bye != nil {
-		s.bye.Stop()
-	}
-	s.bye = time.AfterFunc(byeGrace, shutdown)
+	delete(s.pages, id)
+	s.explicit = true
 	s.mu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *server) watch() {
-	for range time.Tick(10 * time.Second) {
+	for range time.Tick(time.Second) {
 		s.mu.Lock()
-		idle := s.seen && time.Since(s.lastPing) > pingTimeout
+		if !s.seen {
+			s.mu.Unlock()
+			continue
+		}
+		now := time.Now()
+		alive := 0
+		for _, t := range s.pages {
+			if now.Sub(t) <= s.staleAfter {
+				alive++
+			}
+		}
+		quit := false
+		if alive > 0 {
+			s.emptyAt = time.Time{}
+		} else {
+			if s.emptyAt.IsZero() {
+				s.emptyAt = now
+			}
+			limit := s.idleExit
+			if s.explicit {
+				limit = byeGrace
+			}
+			quit = now.Sub(s.emptyAt) > limit
+		}
 		s.mu.Unlock()
-		if idle {
+		if quit {
 			shutdown()
 		}
 	}
@@ -330,6 +380,17 @@ func openBrowser(url string) error {
 	return cmd.Start()
 }
 
+func running(port int) bool {
+	client := http.Client{Timeout: 800 * time.Millisecond}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/api/hello", port))
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	var v map[string]string
+	return json.NewDecoder(resp.Body).Decode(&v) == nil && v["app"] == "planer"
+}
+
 func listen(port int) (net.Listener, error) {
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err == nil {
@@ -341,7 +402,18 @@ func listen(port int) (net.Listener, error) {
 func main() {
 	port := flag.Int("port", defaultPort, "preferred port")
 	noBrowser := flag.Bool("no-browser", false, "do not open the browser")
+	stale := flag.Duration("stale", 2*time.Minute, "time without a heartbeat after which a page counts as gone")
+	idle := flag.Duration("idle-exit", 3*time.Minute, "how long to wait with no pages before quitting")
 	flag.Parse()
+
+	if running(*port) {
+		url := fmt.Sprintf("http://127.0.0.1:%d", *port)
+		fmt.Println("Planer is already running at " + url)
+		if !*noBrowser {
+			_ = openBrowser(url)
+		}
+		return
+	}
 
 	sub, err := fs.Sub(assets, "web")
 	if err != nil {
@@ -350,11 +422,14 @@ func main() {
 	}
 
 	s := newServer()
+	s.staleAfter = *stale
+	s.idleExit = *idle
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/image", s.handleImage)
 	mux.HandleFunc("/api/backups", s.handleBackups)
 	mux.HandleFunc("/api/backup", s.handleBackup)
+	mux.HandleFunc("/api/hello", s.handleHello)
 	mux.HandleFunc("/api/ping", s.handlePing)
 	mux.HandleFunc("/api/bye", s.handleBye)
 	files := http.FileServer(http.FS(sub))

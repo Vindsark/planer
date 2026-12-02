@@ -18,6 +18,7 @@
 
   const STATE_VERSION = 2;
   const BACKUP_KEY = 'planer.backups';
+  const pageId = Math.random().toString(36).slice(2) + Date.now().toString(36);
 
   function cleanNotes(src) {
     const out = {};
@@ -29,94 +30,120 @@
     return out;
   }
 
-  function stateHasContent(text) {
+  function hasData(j) {
+    return !!j && typeof j === 'object' && (Object.keys(j.notes || {}).length > 0 || Object.keys(j.settings || {}).length > 0);
+  }
+
+  function parseJson(text) {
     try {
-      const j = JSON.parse(text);
-      return Object.keys(j.notes || {}).length > 0 || Object.keys(j.settings || {}).length > 0;
+      return JSON.parse(text);
     } catch (e) {
-      return false;
+      return null;
     }
   }
 
   function notesIn(text) {
-    try {
-      return Object.keys(JSON.parse(text).notes || {}).length;
-    } catch (e) {
-      return 0;
-    }
+    const j = parseJson(text);
+    return j && j.notes ? Object.keys(j.notes).length : 0;
+  }
+
+  function setStatus(kind) {
+    const el = $('#saveState');
+    if (!el) return;
+    const t = new Date().toLocaleTimeString();
+    el.className = 'savestate ' + kind;
+    if (kind === 'pending') el.textContent = 'Сохраняется…';
+    else if (kind === 'failed') el.textContent = 'Не сохранено: нет связи с программой';
+    else el.textContent = (serverMode ? 'Сохранено ' : 'Сохранено в браузере ') + t;
+    el.title = serverMode && Store.dir ? 'Папка с данными: ' + Store.dir : '';
   }
 
   const Store = {
     timer: null,
+    retry: null,
     dirty: false,
+    sending: false,
+    again: false,
+    forceNext: false,
+    failing: false,
+    base: 0,
+    last: 0,
+    dir: '',
     onSaved: null,
     async load() {
-      let state = null;
+      let remote = null;
       try {
         const r = await fetch('api/state', { cache: 'no-store' });
         if (r.ok) {
-          state = await r.json();
+          remote = await r.json();
           serverMode = true;
         }
       } catch (e) {
         serverMode = false;
       }
-      if (serverMode) {
+      const mirror = parseJson(localStorage.getItem('planer.state') || 'null');
+      if (!serverMode) {
+        let state = mirror;
         try {
-          const r = await fetch('api/image', { cache: 'no-store' });
-          if (r.ok) {
-            const t = await r.text();
-            if (t) state.image = t;
+          const im = localStorage.getItem('planer.image');
+          if (im) {
+            state = state || {};
+            state.image = im;
           }
         } catch (e) {}
-        return state;
+        return { state: state, recovered: false };
+      }
+      this.base = +remote.savedAt || 0;
+      let state = remote;
+      let recovered = false;
+      if (hasData(mirror) && (+mirror.savedAt || 0) > this.base && (!hasData(remote) || (+mirror.base || 0) === this.base)) {
+        state = mirror;
+        recovered = true;
       }
       try {
-        state = JSON.parse(localStorage.getItem('planer.state') || 'null');
-      } catch (e) {
-        state = null;
-      }
-      try {
-        const im = localStorage.getItem('planer.image');
-        if (im) {
-          state = state || {};
-          state.image = im;
+        const r = await fetch('api/image', { cache: 'no-store' });
+        if (r.ok) {
+          const t = await r.text();
+          if (t) state.image = t;
         }
       } catch (e) {}
-      return state;
+      try {
+        const r = await fetch('api/hello', { cache: 'no-store' });
+        if (r.ok) this.dir = (await r.json()).dir || '';
+      } catch (e) {}
+      return { state: state, recovered: recovered };
     },
     payload() {
-      return JSON.stringify({ version: STATE_VERSION, settings: st, notes: notes });
+      this.last = Math.max(Date.now(), this.last + 1);
+      return JSON.stringify({ version: STATE_VERSION, savedAt: this.last, base: this.base, settings: st, notes: notes });
     },
     save() {
       this.dirty = true;
+      setStatus('pending');
       clearTimeout(this.timer);
-      this.timer = setTimeout(function () { Store.flush(); }, 150);
+      this.timer = setTimeout(function () { Store.flush(); }, 60);
     },
-    flush(force) {
-      if (!this.dirty && !force) return;
+    flush(opts) {
+      opts = opts || {};
+      if (!this.dirty && !opts.force && !opts.always) return Promise.resolve(true);
       clearTimeout(this.timer);
+      clearTimeout(this.retry);
       this.dirty = false;
       const body = this.payload();
-      if (serverMode) {
-        fetch('api/state' + (force ? '?force=1' : ''), {
-          method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
-          body: body,
-          keepalive: body.length < 60000
-        }).then(function (r) {
-          if (!r.ok) toast('Не удалось сохранить данные');
-          else if (Store.onSaved) Store.onSaved();
-        }).catch(function () {});
-        return;
+      this.mirror(body, opts.force);
+      if (!serverMode) {
+        setStatus('local');
+        if (this.onSaved) this.onSaved();
+        return Promise.resolve(true);
       }
-      this.localWrite(body, force);
+      return this.send(body, opts);
     },
-    localWrite(body, force) {
+    mirror(body, force) {
       try {
         const prev = localStorage.getItem('planer.state');
-        if (prev && stateHasContent(prev)) {
-          const list = JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]');
+        const prevJson = parseJson(prev);
+        if (hasData(prevJson)) {
+          const list = parseJson(localStorage.getItem(BACKUP_KEY) || '[]') || [];
           const last = list[list.length - 1];
           const stale = !last || Date.now() - last.t > 5 * 60 * 1000;
           const shrunk = notesIn(body) < notesIn(prev);
@@ -127,10 +154,65 @@
           }
         }
         localStorage.setItem('planer.state', body);
-        if (Store.onSaved) Store.onSaved();
       } catch (e) {
-        toast('Не удалось сохранить данные в браузере');
+        if (!serverMode) toast('Не удалось сохранить данные в браузере');
       }
+    },
+    send(body, opts) {
+      if (this.sending) {
+        this.again = true;
+        if (opts.force) this.forceNext = true;
+        return Promise.resolve(false);
+      }
+      this.sending = true;
+      const savedAtNow = JSON.parse(body).savedAt;
+      const query = opts.force ? '?force=1' : (this.base ? '?base=' + this.base : '');
+      return fetch('api/state' + query, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: body,
+        keepalive: body.length < 60000
+      }).then(function (r) {
+        if (r.status === 204) {
+          Store.base = savedAtNow;
+          Store.failing = false;
+          setStatus('saved');
+          if (Store.onSaved) Store.onSaved();
+          return true;
+        }
+        if (r.status === 409) {
+          return r.json().then(function (remote) {
+            Store.base = +remote.savedAt || 0;
+            notes = Object.assign({}, cleanNotes(remote.notes), notes);
+            render();
+            toast('Изменения из другой вкладки объединены с вашими');
+            Store.dirty = true;
+            return false;
+          });
+        }
+        Store.fail();
+        return false;
+      }).catch(function () {
+        Store.fail();
+        return false;
+      }).then(function (ok) {
+        Store.sending = false;
+        if (Store.again || Store.dirty) {
+          const force = Store.forceNext;
+          Store.again = false;
+          Store.forceNext = false;
+          Store.dirty = true;
+          Store.timer = setTimeout(function () { Store.flush({ force: force }); }, 60);
+        }
+        return ok;
+      });
+    },
+    fail() {
+      this.failing = true;
+      this.dirty = true;
+      setStatus('failed');
+      clearTimeout(this.retry);
+      this.retry = setTimeout(function () { Store.flush({ always: true }); }, 3000);
     },
     saveImage() {
       if (serverMode) {
@@ -159,13 +241,10 @@
           return [];
         }
       }
-      try {
-        return JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]').map(function (b, i) {
-          return { id: String(i), time: new Date(b.t), notes: notesIn(b.data) };
-        }).reverse();
-      } catch (e) {
-        return [];
-      }
+      const list = parseJson(localStorage.getItem(BACKUP_KEY) || '[]') || [];
+      return list.map(function (b, i) {
+        return { id: String(i), time: new Date(b.t), notes: notesIn(b.data) };
+      }).reverse();
     },
     async readBackup(id) {
       if (serverMode) {
@@ -173,6 +252,23 @@
         return r.json();
       }
       return JSON.parse(JSON.parse(localStorage.getItem(BACKUP_KEY) || '[]')[+id].data);
+    },
+    async resync() {
+      if (!serverMode || this.dirty || this.sending || $('#noteDlg').open) return;
+      try {
+        const r = await fetch('api/state', { cache: 'no-store' });
+        if (!r.ok) return;
+        const remote = await r.json();
+        if ((+remote.savedAt || 0) > this.base && hasData(remote)) {
+          this.base = +remote.savedAt;
+          st = Object.assign({}, P.defaults, remote.settings || {});
+          notes = cleanNotes(remote.notes);
+          buildMonthSelect();
+          buildPalettes();
+          change(false);
+          toast('Данные обновлены из другой вкладки');
+        }
+      } catch (e) {}
     }
   };
 
@@ -329,10 +425,10 @@
     sheet.style.height = Math.floor(h * k) + 'px';
   }
 
-  function change() {
+  function change(persist) {
     syncControls();
     render();
-    Store.save();
+    if (persist !== false) Store.save();
   }
 
   function shift(dir) {
@@ -659,8 +755,6 @@
       if (noteSession.backup === undefined) delete notes[noteSession.key];
       else notes[noteSession.key] = noteSession.backup;
       render();
-    } else {
-      Store.save();
     }
     noteSession.key = null;
   }
@@ -680,12 +774,19 @@
       const n = e.target.closest('[data-note]');
       if (n) openNote(n.getAttribute('data-note'));
     });
-    $('#noteForm').addEventListener('submit', function () { noteSession.saved = true; });
+    $('#noteForm').addEventListener('submit', function () {
+      noteSession.saved = true;
+      Store.save();
+      Store.flush();
+    });
     $('#noteDlg').addEventListener('close', finishNote);
     $('#noteCancel').addEventListener('click', function () { $('#noteDlg').close(); });
     $('#noteDel').addEventListener('click', function () {
       delete notes[noteSession.key];
       noteSession.saved = true;
+      render();
+      Store.save();
+      Store.flush();
       $('#noteDlg').close();
     });
     $('#noteFit').addEventListener('click', fitNoteSize);
@@ -778,7 +879,7 @@
     buildMonthSelect();
     buildPalettes();
     change();
-    Store.flush(true);
+    Store.flush({ force: true });
     refreshBackups();
     toast('Данные восстановлены');
   }
@@ -797,13 +898,20 @@
 
   function startHeartbeat() {
     if (!serverMode) return;
-    const ping = function () { fetch('api/ping', { method: 'POST' }).catch(function () {}); };
+    const ping = function () {
+      fetch('api/ping?id=' + pageId, { method: 'POST' }).then(function (r) {
+        if (r.ok && Store.failing) Store.flush({ always: true });
+      }).catch(function () {
+        Store.fail();
+      });
+    };
     ping();
-    setInterval(ping, 5000);
+    setInterval(ping, 4000);
   }
 
   async function init() {
-    const saved = await Store.load();
+    const loaded = await Store.load();
+    const saved = loaded.state;
     if (saved && saved.settings) st = Object.assign({}, P.defaults, saved.settings);
     if (saved && saved.notes) notes = cleanNotes(saved.notes);
     if (saved && typeof saved.image === 'string' && saved.image.indexOf('data:image/') === 0) image = saved.image;
@@ -817,11 +925,29 @@
     window.addEventListener('afterprint', function () { $('#printRoot').innerHTML = ''; });
     document.addEventListener('visibilitychange', function () {
       if (document.visibilityState === 'hidden') Store.flush();
+      else Store.resync();
     });
-    window.addEventListener('beforeunload', function () { Store.flush(); });
+    window.addEventListener('beforeunload', function (e) {
+      Store.flush();
+      if (Store.failing) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    });
     window.addEventListener('pagehide', function () {
       Store.flush();
-      if (serverMode) navigator.sendBeacon('api/bye');
+      if (serverMode) navigator.sendBeacon('api/bye?id=' + pageId);
+    });
+    $('#saveBtn').addEventListener('click', function () {
+      Store.flush({ always: true }).then(function (ok) {
+        toast(ok ? (serverMode ? 'Сохранено на диск' : 'Сохранено в браузере') : 'Не удалось сохранить: нет связи с программой');
+      });
+    });
+    window.addEventListener('keydown', function (e) {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        e.preventDefault();
+        $('#saveBtn').click();
+      }
     });
     let refreshTimer = null;
     Store.onSaved = function () {
@@ -830,10 +956,12 @@
     };
     syncControls();
     render();
-    if (migrate) {
-      if (image) Store.saveImage();
+    if (migrate || loaded.recovered) {
+      if (image && migrate) Store.saveImage();
       Store.save();
     }
+    if (loaded.recovered) toast('Восстановлены правки, которые не успели записаться на диск');
+    setStatus(serverMode ? 'saved' : 'local');
     refreshBackups();
     startHeartbeat();
   }
